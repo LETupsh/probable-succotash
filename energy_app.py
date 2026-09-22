@@ -20,6 +20,8 @@ from streamlit_cookies_manager import EncryptedCookieManager
 USER_CREDENTIALS = {
     "msj01": "888888",
     "cyt01": "888888",
+    "lpt01": "123456",
+    "gdp01": "123456",
     "user01": "000000"
 }
 
