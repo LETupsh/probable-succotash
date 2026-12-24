@@ -157,9 +157,12 @@ def calculate_single_case(
     storage_efficiency_p3, discharge_depth_p2,
     peak_valley_map, prices, month_8760_array,
     discharge_allowed, return_hourly=False,
-    hourly_self_prices=None, hourly_on_grid_prices=None
+    hourly_self_prices=None, hourly_on_grid_prices=None, pv_ac_mw=None
 ):
+    # 光伏单位曲线按 1 MWp 归一化。仅在启用容配比换算时对逐小时输出作交流侧限幅。
     pv_generation = pv_unit_data * pv_capacity_1mw
+    if pv_ac_mw is not None:
+        pv_generation = np.minimum(pv_generation, pv_ac_mw * 1000.0)
     wind_generation = wind_unit_data * wind_capacity_1mw
     generation_data = pv_generation + wind_generation
 
@@ -343,20 +346,24 @@ def calculate_single_case(
 def perform_batch_calculation(pv_unit_data, wind_unit_data, load_data, params, month_8760_array):
     batch_results = []
     total_load_sum = np.sum(load_data)
+    ratio = params.get("pv_ratio", 1.0)
+    if not math.isfinite(ratio) or ratio <= 0:
+        raise ValueError("光伏容配比须为正数")
     for index, (current_pv, current_wind, current_power, current_duration) in enumerate(params["cases"], 1):
         res = calculate_single_case(
             pv_unit_data, wind_unit_data, load_data,
-            current_pv, current_wind, current_power, current_duration,
+            current_pv * ratio, current_wind, current_power, current_duration,
             params['efficiency'], params['depth'],
             params['peak_valley_map'], params['prices'],
             month_8760_array, params['discharge_allowed'],
             hourly_self_prices=params.get('hourly_self_prices'),
-            hourly_on_grid_prices=params.get('hourly_on_grid_prices')
+            hourly_on_grid_prices=params.get('hourly_on_grid_prices'),
+            pv_ac_mw=current_pv if ratio != 1 else None
         )
         batch_results.append({
-            "光伏容量 (MW)": current_pv,
+            "光伏交流侧容量 (MW)": current_pv,
             "风电容量 (MW)": current_wind,
-            "光伏利用小时数 (h)": res["pv_hours"],
+            "光伏直流侧利用小时数 (h)": res["pv_hours"],
             "风电利用小时数 (h)": res["wind_hours"],
             "储能功率 (MW)": current_power,
             "储能时长 (h)": current_duration,
@@ -382,7 +389,11 @@ def perform_batch_calculation(pv_unit_data, wind_unit_data, load_data, params, m
         basis = bases.get(params["mode"], total)
         batch_results[-1].update({
             "方案编号": index,
-            "总装机配储比例 (%)": round(100*current_power/total,8) if total else None,
+            "光伏容配比": ratio,
+            "光伏直流侧容量 (MWp)": current_pv * ratio,
+            "新能源交流侧总装机 (MW)": total,
+            "光伏交流侧利用小时数 (h)": res["total_pv_generation"] / (current_pv * 1000) if current_pv else 0.,
+            "交流侧配储比例 (%)": round(100*current_power/total,8) if total else None,
             "设定配储比例 (%)": round(100*current_power/basis,8) if basis else (0. if current_power == 0 else None),
             "年购电量 (万 kWh)": (total_load_sum-res["total_consumption_sum"])/10000,
             "年上网电量 (万 kWh)": res["total_on_grid_sum"]/10000,
@@ -399,15 +410,16 @@ def write_batch_results_to_excel(results, params):
     sheet = workbook.active
     sheet.title = "批量计算汇总"
     headers = [
-        "序号", "光伏容量 (MW)", "风电容量 (MW)", "光伏利用小时数 (h)", "风电利用小时数 (h)",
+        "序号", "光伏交流侧容量 (MW)", "风电容量 (MW)", "光伏直流侧利用小时数 (h)", "风电利用小时数 (h)",
         "储能功率 (MW)", "储能时长 (h)", "储能容量 (MWh)",
         "加权自用电价", "加权上网电价", "综合电价",
         "总发电量 (kWh)", "消纳总电量 (kWh)", "上网总电量 (kWh)", "折损总电量 (kWh)",
         "自用比例 (%)", "绿电占用电比例 (%)",
         "储能等效循环次数"
     ]
-    extra = ["总装机配储比例 (%)","设定配储比例 (%)","年购电量 (万 kWh)","年上网电量 (万 kWh)",
-             "最大小时平均上网功率 (MW)","充放电损耗 (kWh)","期末储能电量 (kWh)","配置方式"]
+    extra = ["交流侧配储比例 (%)","设定配储比例 (%)","年购电量 (万 kWh)","年上网电量 (万 kWh)",
+             "最大小时平均上网功率 (MW)","充放电损耗 (kWh)","期末储能电量 (kWh)","配置方式",
+             "光伏容配比","光伏直流侧容量 (MWp)","新能源交流侧总装机 (MW)","光伏交流侧利用小时数 (h)"]
     headers[14] = "充放电损耗与期末储能电量合计 (kWh)"
     headers.extend(extra)
     sheet.freeze_panes = "B2"
@@ -419,9 +431,9 @@ def write_batch_results_to_excel(results, params):
         sheet.column_dimensions[openpyxl.utils.get_column_letter(col_idx)].width = max(18, len(header)*2+2)
     for row_idx, result in enumerate(results, 2):
         sheet.cell(row=row_idx, column=1, value=row_idx - 1)
-        sheet.cell(row=row_idx, column=2, value=result['光伏容量 (MW)'])
+        sheet.cell(row=row_idx, column=2, value=result['光伏交流侧容量 (MW)'])
         sheet.cell(row=row_idx, column=3, value=result['风电容量 (MW)'])
-        sheet.cell(row=row_idx, column=4, value=round(result['光伏利用小时数 (h)'], 3))
+        sheet.cell(row=row_idx, column=4, value=round(result['光伏直流侧利用小时数 (h)'], 3))
         sheet.cell(row=row_idx, column=5, value=round(result['风电利用小时数 (h)'], 3))
         sheet.cell(row=row_idx, column=6, value=result['储能功率 (MW)'])
         sheet.cell(row=row_idx, column=7, value=result['储能时长 (h)'])
@@ -448,22 +460,25 @@ def write_hourly_data_to_excel(hourly_data, scheme_info):
     sheet = workbook.active
     sheet.title = "8760逐时过程量"
     summary_headers = [
-        "光伏容量 (MW)", "风电容量 (MW)", "储能功率 (MW)", "储能时长 (h)",
+        "光伏交流侧容量 (MW)", "风电容量 (MW)", "储能功率 (MW)", "储能时长 (h)",
         "储能容量 (MWh)", "综合电价", "总发电量 (kWh)", "总消纳电量 (kWh)",
         "总上网电量 (kWh)", "充放电损耗与期末储能电量合计 (kWh)", "自用比例 (%)", "绿电占用电比例 (%)"
     ]
+    pv_fields = ["光伏容配比","光伏直流侧容量 (MWp)","新能源交流侧总装机 (MW)"]
+    summary_headers.extend(pv_fields)
     for col_idx, header in enumerate(summary_headers, 1):
         cell = sheet.cell(row=1, column=col_idx, value=header)
         cell.font = Font(bold=True, size=10)
         cell.alignment = Alignment(horizontal="center")
     summary_values = [
-        scheme_info.get('光伏容量 (MW)', ''), scheme_info.get('风电容量 (MW)', ''),
+        scheme_info.get('光伏交流侧容量 (MW)', ''), scheme_info.get('风电容量 (MW)', ''),
         scheme_info.get('储能功率 (MW)', ''), scheme_info.get('储能时长 (h)', ''),
         scheme_info.get('储能容量 (MWh)', ''), round(scheme_info.get('综合电价', 0), 4),
         round(scheme_info.get('总发电量 (kWh)', 0), 2), round(scheme_info.get('总消纳电量 (kWh)', 0), 2),
         round(scheme_info.get('总上网电量 (kWh)', 0), 2), round(scheme_info.get('总折损电量 (kWh)', 0), 2),
         round(scheme_info.get('自用比例 (%)', 0), 2), round(scheme_info.get('绿电占用电比例 (%)', 0), 2),
     ]
+    summary_values.extend(scheme_info[k] for k in pv_fields)
     for col_idx, val in enumerate(summary_values, 1):
         cell = sheet.cell(row=2, column=col_idx, value=val)
         cell.alignment = Alignment(horizontal="center")
@@ -582,13 +597,15 @@ def scenario_inputs():
     linked = a.selectbox("风光配置方式", ["风光独立设置", "固定总装机，调整风光比例"]) != "风光独立设置"
     mode = b.selectbox("储能配置方式", ["固定功率", "按新能源总装机比例", "按光伏装机比例",
                                      "按风电装机比例", "固定储能容量", "不配置储能"])
-    a,b,c,d = st.columns(4)
+    a,b,r,c,d = st.columns([1.35,1.05,1.05,1.1,1.05])
+    ratio = r.number_input("光伏容配比", min_value=0.001, value=1.0, step=0.05, format="%.3f",
+                           help="光伏组件直流侧容量（MWp）与光伏交流侧容量（MW）之比。按交流侧每 MW 归一化的出力曲线如已含容配比影响，请保持 1.000。")
     fields = {}
     if linked:
-        fields["新能源总装机 (MW)"] = a.text_input("新能源总装机 (MW)", "15")
+        fields["新能源交流侧总装机 (MW)"] = a.text_input("新能源交流侧总装机 (MW)", "15")
         fields["风电占比 (%)"] = b.text_input("风电占比 (%)", "0,50,25")
     else:
-        fields["光伏容量 (MW)"] = a.text_input("光伏容量 (MW)", "5")
+        fields["光伏交流侧容量 (MW)"] = a.text_input("光伏交流侧容量 (MW)", "5")
         fields["风电容量 (MW)"] = b.text_input("风电容量 (MW)", "2")
     none = mode == "不配置储能"
     name, default = {"固定功率": ("储能功率 (MW)", "2,4,1"),
@@ -596,6 +613,9 @@ def scenario_inputs():
                      "不配置储能": ("储能功率 (MW)", "0")}.get(mode, ("配储比例 (%)", "10,30,5"))
     fields[name] = c.text_input(name, default, disabled=none, key="size_"+mode)
     fields["储能时长 (h)"] = d.text_input("储能时长 (h)", "0" if none else "1,4,1", disabled=none)
+    st.caption("风光装机及配储比例均按交流侧计算。光伏直流侧容量（MWp）＝光伏交流侧容量（MW）× 容配比。")
+    if ratio != 1:
+        st.caption("光伏出力按每 MWp 的逐时电量折算，每小时发电量受交流侧容量限制。若输入曲线已按每 MW 交流容量折算，请勿重复换算。")
     baseline = st.checkbox("同时计算无储能基准方案", value=True, disabled=none)
     args = []
     for label, raw in fields.items():
@@ -603,17 +623,17 @@ def scenario_inputs():
             args.append(parse_batch_input(raw))
         except ValueError as exc:
             st.error(f"{label} 输入有误，请检查数值、起止顺序和步长。" if "float" in str(exc) else f"{label}：{exc}")
-            return [], mode
+            return [], mode, ratio
     try:
         cases = make_cases(linked, mode, *args, baseline)
     except ValueError as exc:
         st.error(str(exc))
-        return [], mode
+        return [], mode, ratio
     pv, wind, power, hours = cases[0]
     count = len({case[:2] for case in cases})
-    st.caption(f"{count} 组风光装机组合，合并重复配置后共 {len(cases)} 个方案。首个方案为光伏 {pv:g} MW、风电 {wind:g} MW，"
+    st.caption(f"{count} 组风光装机组合，合并重复配置后共 {len(cases)} 个方案。首个方案为光伏交流侧 {pv:g} MW、直流侧 {pv*ratio:g} MWp，风电 {wind:g} MW，"
                f"储能 {power:g} MW × {hours:g} h = {power*hours:g} MWh。")
-    return cases, mode
+    return cases, mode, ratio
 
 
 def get_final_map():
@@ -645,12 +665,13 @@ def color_time_periods(val):
 # ===================== 典型日分析与方案对比 =====================
 def hourly_case(inputs, scheme, params, duration):
     return calculate_single_case(
-        *inputs, scheme["光伏容量 (MW)"], scheme["风电容量 (MW)"],
+        *inputs, scheme["光伏直流侧容量 (MWp)"], scheme["风电容量 (MW)"],
         scheme["储能功率 (MW)"], duration,
         params["efficiency"], params["depth"], params["peak_valley_map"],
         params["prices"], generate_8760_month_array(), params["discharge_allowed"],
         return_hourly=True, hourly_self_prices=params.get("hourly_self_prices"),
-        hourly_on_grid_prices=params.get("hourly_on_grid_prices")
+        hourly_on_grid_prices=params.get("hourly_on_grid_prices"),
+        pv_ac_mw=scheme["光伏交流侧容量 (MW)"] if scheme["光伏容配比"] != 1 else None
     )["hourly_data"]
 
 
@@ -661,13 +682,13 @@ def compare_grid(frame, mode, eligible):
     axis = a.selectbox("比选参数", ["配储比例 × 时长", "储能功率 × 时长", "光伏 × 风电"])
     metric = b.selectbox("评价指标", metrics)
     if axis == "光伏 × 风电":
-        x,y = "光伏容量 (MW)", "风电容量 (MW)"
+        x,y = "光伏交流侧容量 (MW)", "风电容量 (MW)"
         storage = "设定配储比例 (%)" if "比例" in mode else ("储能容量 (MWh)" if mode == "固定储能容量" else "储能功率 (MW)")
         group = [storage, "储能时长 (h)"]
     else:
-        x = "储能功率 (MW)" if axis.startswith("储能") else "总装机配储比例 (%)"
+        x = "储能功率 (MW)" if axis.startswith("储能") else "交流侧配储比例 (%)"
         y = "储能时长 (h)"
-        group = ["光伏容量 (MW)", "风电容量 (MW)"]
+        group = ["光伏交流侧容量 (MW)", "风电容量 (MW)"]
     sub = frame.dropna(subset=group+[x,y]).copy()
     if axis != "光伏 × 风电":
         sub = sub[sub[y] > 0]
@@ -706,14 +727,14 @@ def compare_grid(frame, mode, eligible):
     if limited:
         marker = "✓ 表示符合全部筛选条件。" if sub[x].nunique()<=14 else "请在筛选结果表查看具体方案。"
         st.caption(f"图中 {int(chosen.sum())} 个方案符合筛选条件。{marker}")
-    st.caption("图中保留本批次的全部可比方案。颜色越深，指标值越大。空白表示未计算该组合。配储比例按风光总装机容量折算。")
+    st.caption("图中保留本批次的全部可比方案。颜色越深，指标值越大。空白表示未计算该组合。配储比例按风光交流侧总装机容量折算。")
 
 
 def results_panel(frame, mode):
     st.subheader("方案筛选与排序")
-    st.caption("仅显示符合条件的方案，未填写的指标不参与筛选。配储比例按储能功率占风光总装机容量的比例计算。")
+    st.caption("仅显示符合条件的方案，未填写的指标不参与筛选。配储比例按储能功率占风光交流侧总装机容量的比例计算。")
     rules = [("自用比例下限 (%)","自用比例 (%)",True),("绿电占比下限 (%)","绿电占用电比例 (%)",True),
-             ("配储比例上限 (%)","总装机配储比例 (%)",False),("年上网电量上限 (万 kWh)","年上网电量 (万 kWh)",False),
+             ("配储比例上限 (%)","交流侧配储比例 (%)",False),("年上网电量上限 (万 kWh)","年上网电量 (万 kWh)",False),
              ("小时平均上网功率上限 (MW)","最大小时平均上网功率 (MW)",False)]
     filtered = frame
     for col,(label,key,minimum) in zip(st.columns(5),rules):
@@ -731,12 +752,12 @@ def results_panel(frame, mode):
     if filtered.empty:
         st.warning("未找到满足全部条件的方案，请调整筛选条件。")
     else:
-        first = ["方案编号","光伏容量 (MW)","风电容量 (MW)","总装机配储比例 (%)","储能功率 (MW)","储能时长 (h)",
+        first = ["方案编号","光伏交流侧容量 (MW)","光伏容配比","光伏直流侧容量 (MWp)","风电容量 (MW)","交流侧配储比例 (%)","储能功率 (MW)","储能时长 (h)",
                  "储能容量 (MWh)","自用比例 (%)","绿电占用电比例 (%)","年购电量 (万 kWh)","年上网电量 (万 kWh)"]
         show = filtered[first+[k for k in frame if k not in first and "消纳 (%)" not in k]]
         show = show.rename(columns={"总折损电量 (kWh)": "充放电损耗与期末储能电量合计 (kWh)"})
         st.dataframe(show,hide_index=True,width="stretch",height=min(354,len(show)*35+40),
-                     column_config={k:st.column_config.NumberColumn(format="%.4f" if "电价" in k else "%.2f")
+                     column_config={k:st.column_config.NumberColumn(format="%.4f" if "电价" in k else ("%.3f" if k=="光伏容配比" else "%.2f"))
                                     for k in show if k!="方案编号"})
         st.download_button("下载筛选结果 (CSV)",show.to_csv(index=False).encode("utf-8-sig"),
                            "方案筛选.csv","text/csv",key="filtered_csv")
@@ -896,7 +917,7 @@ def typical_day(inputs, scheme, params, original, prefix):
     base = float(scheme["储能时长 (h)"])
     power = float(scheme["储能功率 (MW)"])
     st.subheader("典型日分析与方案对比")
-    st.caption(f"光伏 {scheme['光伏容量 (MW)']:g} MW　｜　风电 {scheme['风电容量 (MW)']:g} MW　｜　"
+    st.caption(f"光伏交流侧 {scheme['光伏交流侧容量 (MW)']:g} MW，直流侧 {scheme['光伏直流侧容量 (MWp)']:g} MWp（容配比 {scheme['光伏容配比']:g}）　｜　风电 {scheme['风电容量 (MW)']:g} MW　｜　"
                f"储能功率 {power:g} MW　｜　基准方案储能时长 {base:g} h　｜　其余参数与基准方案一致")
     if power == 0:
         st.info("当前方案未配置储能。请选择已配置储能的方案，再比较不同储能时长。")
@@ -1228,7 +1249,7 @@ def main():
 
             st.markdown("---")
             st.subheader("批量计算参数设置")
-            cases, mode = scenario_inputs()
+            cases, mode, ratio = scenario_inputs()
             if not price_ready:
                 st.info("请先在「电价与时段配置」页签上传并校验逐时电价。")
             if st.button("开始执行模拟计算", type="primary", disabled=not price_ready or not cases):
@@ -1237,7 +1258,7 @@ def main():
                     return
                 with st.spinner("正在进行计算..."):
                     params = {
-                        "cases": cases, "mode": mode, "efficiency": eff, "depth": dep,
+                        "cases": cases, "pv_ratio": ratio, "mode": mode, "efficiency": eff, "depth": dep,
                         "peak_valley_map": get_final_map(), "prices": prices,
                         "discharge_allowed": dict(st.session_state.discharge_allowed),
                         "hourly_self_prices": hourly_self_prices, "hourly_on_grid_prices": hourly_on_grid_prices,
@@ -1256,7 +1277,7 @@ def main():
                     and st.session_state.get("last_source_digest") == source_digest):
                 res_df = pd.DataFrame(st.session_state.batch_results)
                 snapshot = st.session_state.last_params
-                if (cases != snapshot["cases"] or mode != snapshot["mode"] or eff != snapshot["efficiency"]
+                if (ratio != snapshot.get("pv_ratio",1.) or cases != snapshot["cases"] or mode != snapshot["mode"] or eff != snapshot["efficiency"]
                         or dep != snapshot["depth"] or prices != snapshot["prices"]
                         or get_final_map() != snapshot["peak_valley_map"]
                         or snapshot["discharge_allowed"] != st.session_state.discharge_allowed
@@ -1278,7 +1299,7 @@ def main():
                 if st.session_state.get("scheme_selector") not in matching:
                     st.session_state.pop("scheme_selector", None)
                 scheme_options = [
-                    f"方案{idx}：光伏{res['光伏容量 (MW)']}MW_风电{res['风电容量 (MW)']}MW_储能{res['储能功率 (MW)']}MWx{res['储能时长 (h)']}h"
+                    f"方案{idx}：光伏{res['光伏交流侧容量 (MW)']:g}MW / {res['光伏直流侧容量 (MWp)']:g}MWp_风电{res['风电容量 (MW)']}MW_储能{res['储能功率 (MW)']}MWx{res['储能时长 (h)']}h"
                     for idx, res in enumerate(st.session_state.batch_results, 1)
                 ]
                 selected_scheme_idx = st.selectbox(
