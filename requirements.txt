@@ -1,6 +1,7 @@
 numpy
 openpyxl
 pandas>=1.4.0,<3.0.0
-streamlit>=1.30.0
+streamlit>=1.51.0,<2
 extra-streamlit-components
 streamlit-cookies-manager-v2>=0.3.1
+altair>=5,<6
