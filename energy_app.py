@@ -675,6 +675,136 @@ def hourly_case(inputs, scheme, params, duration):
     )["hourly_data"]
 
 
+def trend_groups(frame, axis, mode):
+    """把未参与横轴变化的配置固定下来，同一条线中每个横坐标只对应一个方案。"""
+    pv, wind = "光伏交流侧容量 (MW)", "风电容量 (MW)"
+    power, duration = "储能功率 (MW)", "储能时长 (h)"
+    total = "新能源交流侧总装机 (MW)"
+    source = frame.copy()
+    source[total] = source[total].round(8)
+    storage = "设定配储比例 (%)" if mode in ("按光伏装机比例","按风电装机比例") else power
+    if axis == "风光装机组合":
+        fixed = [total, storage, duration]
+        order = pv
+    elif axis == duration:
+        fixed = [pv, wind, power]
+        order = axis
+    elif axis in (power, "交流侧配储比例 (%)", "储能容量 (MWh)"):
+        fixed = [pv, wind, duration]
+        order = axis
+    else:
+        fixed = [wind if axis == pv else pv, storage, duration]
+        order = axis
+    source = source.dropna(subset=[order]+fixed)
+    groups = source.groupby(fixed, sort=False).groups
+    return source, fixed, order, groups
+
+
+@st.fragment
+def comparison_trend(frame, mode, eligible):
+    st.subheader("方案指标变化趋势")
+    pv, wind = "光伏交流侧容量 (MW)", "风电容量 (MW)"
+    power, hours = "储能功率 (MW)", "储能时长 (h)"
+    capacity, share = "储能容量 (MWh)", "交流侧配储比例 (%)"
+    total = "新能源交流侧总装机 (MW)"
+    axes = ["风光装机组合", pv, wind, share, power, hours, capacity]
+    # 优先展示可形成连续比较的参数，只有一组风光配置时优先展示储能变化。
+    if frame[[pv,wind]].drop_duplicates().shape[0] == 1:
+        default = share if frame[power].nunique()>2 else hours
+    elif frame[total].round(8).nunique() == len(frame[[pv,wind]].drop_duplicates()):
+        default = pv if frame[pv].nunique()>1 else wind
+    else:
+        default = axes[0]
+    metrics = ["自用比例 (%)","绿电占用电比例 (%)","年购电量 (万 kWh)","年上网电量 (万 kWh)",
+               "最大小时平均上网功率 (MW)","总发电量 (kWh)","总消纳电量 (kWh)",
+               "储能等效循环次数","综合电价"]
+    a,b,c = st.columns([1.15,1.2,2.15])
+    axis = a.selectbox("横轴参数",axes,index=axes.index(default),key="trend_axis")
+    metric = b.selectbox("纵轴指标",metrics,key="trend_metric")
+    source, fixed, order, groups = trend_groups(frame,axis,mode)
+    if not groups:
+        st.info("该参数缺少有效取值，请选择其他横轴参数。")
+        return
+    names = {pv:"光伏",wind:"风电",total:"交流侧总装机",power:"储能功率",hours:"时长"}
+    names["设定配储比例 (%)"] = "光伏配储" if mode=="按光伏装机比例" else "风电配储"
+    def label(key):
+        units = {hours:"h","设定配储比例 (%)":"%"}
+        return " · ".join(f"{names[k]} {v:g} {units.get(k,'MW')}" for k,v in zip(fixed,key))
+    options = sorted(groups,key=lambda k: -len(groups[k]))
+    fixed_key = c.selectbox("固定参数",options,format_func=label,key="trend_fixed_"+axis)
+    line = source.loc[groups[fixed_key]].sort_values(order).copy()
+    if line[order].duplicated().any():
+        st.warning("同一横轴取值对应多个方案，请更换横轴参数。")
+        return
+    a,b,c,d = st.columns([1.15,1.2,1,1.15],vertical_alignment="bottom")
+    scope = a.selectbox("显示范围",["全部可比方案","仅符合筛选条件的方案"],key="trend_scope")
+    low = metric in ("年购电量 (万 kWh)","年上网电量 (万 kWh)","最大小时平均上网功率 (MW)")
+    direction = b.selectbox("目标条件",["不低于","不高于","不设目标"],index=int(low),key="trend_dir_"+metric)
+    unit = "%" if metric.endswith("(%)") else ("元/kWh" if metric=="综合电价" else
+             "次" if metric=="储能等效循环次数" else metric.split("(")[-1].rstrip(")"))
+    enabled = direction != "不设目标"
+    precision = 4 if metric=="综合电价" else 2
+    target = c.number_input("目标值",value=30. if unit=="%" else float(round(line[metric].median(),precision)),
+                            step=1. if unit=="%" else 10.**-precision,format=f"%.{precision}f",
+                            disabled=not enabled,key="trend_target_"+metric)
+    zoom = d.selectbox("纵轴范围",["自动适应","包含零点"],key="trend_scale")
+    if scope != "全部可比方案":
+        line = line.loc[line.index.isin(eligible)].copy()
+    if line.empty:
+        st.info("固定参数下没有符合筛选条件的方案。可切换为“全部可比方案”或调整筛选条件。")
+        return
+    if len(line)>5000:
+        st.info("单条曲线超过 5000 个方案，请使用筛选条件缩小范围。")
+        return
+    combo = axis=="风光装机组合"
+    if combo:
+        line["组合"] = [f"光{p:.10g}，风{w:.10g}" for p,w in zip(line[pv],line[wind])]
+        seq = line["组合"].tolist()
+        x = alt.X("组合:N",sort=seq,title="光伏交流侧容量、风电容量 (MW)",
+                  axis=alt.Axis(labelAngle=-45,labelLimit=170,labelOverlap=len(seq)>18,
+                                values=seq[::max(1,math.ceil(len(seq)/24))]))
+    else:
+        x = alt.X(field=axis,type="quantitative",scale=alt.Scale(zero=False),axis=alt.Axis(tickCount=min(len(line),12)))
+    title = "综合电价 (元/kWh)" if metric=="综合电价" else metric
+    scale = alt.Scale(zero=zoom=="包含零点",nice=True)
+    y = alt.Y(field=metric,type="quantitative",title=title,scale=scale)
+    if enabled:
+        line["目标判定"] = np.where(line[metric]>=target if direction=="不低于" else line[metric]<=target,"达标","未达标")
+    line["表格筛选"] = np.where(line.index.isin(eligible),"符合","未满足")
+    keys = list(dict.fromkeys(["方案编号",pv,"光伏直流侧容量 (MWp)",wind,power,hours,share,metric]))
+    tips = [alt.Tooltip(field=k,type="quantitative",format="d" if k=="方案编号" else
+                        (f",.{precision}f" if k==metric else ",.3~f")) for k in keys]
+    tips += ["表格筛选:N"] + (["目标判定:N"] if enabled else [])
+    base = alt.Chart(line).encode(x=x,y=y)
+    curve = base.mark_line(color="#2878cc",strokeWidth=2.6).encode(
+        order=alt.Order(field=order,type="quantitative",sort="ascending"))
+    points = base.mark_circle(size=58 if len(line)<60 else 20,color="#2878cc",opacity=1).encode(tooltip=tips)
+    chart = curve + points
+    if enabled:
+        rule = alt.Chart(pd.DataFrame({"目标值":[target]})).mark_rule(
+            color="#df4545",strokeDash=[9,6],strokeWidth=2).encode(
+            y=alt.Y("目标值:Q",title=title,scale=scale),tooltip=["目标值:Q"])
+        chart = rule + chart
+    st.altair_chart(chart.properties(height=365).configure_axis(labelFontSize=12,titleFontSize=13),width="stretch")
+    best = line.loc[line[metric].idxmin() if low else line[metric].idxmax()]
+    best_name = "最低值" if low else "最高值"
+    best_at = (f"光伏 {best[pv]:g} MW、风电 {best[wind]:g} MW" if combo
+               else f"{axis.split(' (')[0]} {best[axis]:g} {axis.split('(')[-1][:-1]}")
+    info = f"共 {len(line)} 个方案。"
+    if enabled:
+        info += f"红色虚线为目标值（{direction} {target:,.{precision}f} {unit}），共 **{int((line['目标判定']=='达标').sum())} 个方案达标**。"
+    info += f"{title.split(' (')[0]}{best_name}为 **{best[metric]:,.{precision}f} {unit}**（方案 {int(best['方案编号'])}，{best_at}）。"
+    st.markdown(info)
+    if len(line)==1:
+        st.caption("当前只有一个可比方案。可切换横轴参数，或在批量计算时为相应参数设置取值范围。")
+    st.caption("横轴按参数值递增排列。目标线仅用于图中比较，不改变上方筛选条件。")
+    out = line[keys+["表格筛选"]].copy()
+    if enabled:
+        out["目标条件"],out["目标值"],out["目标判定"] = direction,target,line["目标判定"]
+    st.download_button("下载趋势图数据 (CSV)",out.to_csv(index=False).encode("utf-8-sig"),"方案指标变化趋势.csv","text/csv",key="trend_csv")
+
+
+
 def compare_grid(frame, mode, eligible):
     st.subheader("二维方案比选")
     metrics = ["自用比例 (%)", "绿电占用电比例 (%)", "年购电量 (万 kWh)", "年上网电量 (万 kWh)", "储能等效循环次数", "综合电价"]
@@ -761,6 +891,7 @@ def results_panel(frame, mode):
                                     for k in show if k!="方案编号"})
         st.download_button("下载筛选结果 (CSV)",show.to_csv(index=False).encode("utf-8-sig"),
                            "方案筛选.csv","text/csv",key="filtered_csv")
+    comparison_trend(frame,mode,filtered.index)
     compare_grid(frame,mode,filtered.index)
     return list(filtered.index)
 
